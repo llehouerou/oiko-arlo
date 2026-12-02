@@ -134,9 +134,13 @@ func (b *Bridge) Send(ctx context.Context, address, function string, values map[
 	return b.client.SetMode(ctx, arlo.Mode(mode))
 }
 
-// Oiko asks the camera methods (bridge.Cameras, bridge.Recordings) for the
-// camera Function of a Device only: they never check it.
-var _ bridge.Cameras = (*Bridge)(nil)
+// Oiko asks the camera methods (bridge.Cameras, bridge.PictureTaker,
+// bridge.Recordings) for the camera Function of a Device only: they never
+// check it.
+var (
+	_ bridge.Cameras      = (*Bridge)(nil)
+	_ bridge.PictureTaker = (*Bridge)(nil)
+)
 
 // camera is the key and kind of each camera's Function.
 const camera = "camera"

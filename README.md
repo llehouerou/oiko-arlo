@@ -13,7 +13,9 @@ What it follows:
   battery, a diagnostic Capability in %, whether it is connected (its Availability), and
   a `camera` Function: Oiko's dashboard shows its Picture, the latest image Arlo keeps
   (read without waking the camera), and opens its Live view on a tap, capped at 5 minutes
-  since the camera runs on battery. The camera's History lists its Recordings, the videos
+  since the camera runs on battery. Oiko can also have it take a Picture now, a
+  full-frame snapshot that wakes it, returned within 15 seconds or not at all. The
+  camera's History lists its Recordings, the videos
   in Arlo's library (kept by Arlo up to 31 days), which Members play from Oiko. Each new
   recording is announced as an Event of the `recording` Capability of the `camera`
   Function, as of the recording's start, its data what triggered it (`person`,

@@ -193,11 +193,35 @@ func TestStream(t *testing.T) {
 	})
 }
 
+// TestTakePictureThroughOiko has Oiko take CAM1's Picture, as a Member
+// Program does.
+func TestTakePictureThroughOiko(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s3 := network{"s3.test": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("now")) })}
+		h, emit := home(t, fakeClient{s3: s3, images: map[string]arlo.LastImages{"CAM1": {}}})
+		type result struct {
+			pic bridge.Picture
+			err error
+		}
+		r := make(chan result, 1)
+		go func() {
+			pic, err := h.TakePicture("CAM1", "camera")
+			r <- result{pic, err}
+		}()
+		synctest.Wait()
+		emit(arlo.SnapshotReady{ID: "CAM1", URL: "http://s3.test/CAM1.jpg?" + secret})
+		if got := <-r; got.err != nil || string(got.pic.Data) != "now" {
+			t.Errorf("took %q, %v; want now", got.pic.Data, got.err)
+		}
+	})
+}
+
 // TestTakePicture checks that another camera's snapshot leaves the camera
 // waiting, its own is fetched and dated by its Last-Modified, else on
 // arrival, a missing one fails after 15 s and a late one finds no one
-// waiting, and no error quotes a presigned URL. bridgetest takes no Picture
-// yet: the test calls TakePicture as Oiko does.
+// waiting, and no error quotes a presigned URL. It calls TakePicture
+// directly, to pass a ctx and see the waits; TestTakePictureThroughOiko goes
+// through bridgetest.
 func TestTakePicture(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		shot := time.Now().UTC().Add(-2 * time.Second).Truncate(time.Second) // CAM1's, a second's precision
@@ -290,6 +314,9 @@ func TestNoCameraRefused(t *testing.T) {
 		h := cameras(t, nil, arlo.LastImages{})
 		if _, err := h.Picture("BASE", "arming"); !errors.Is(err, bridgetest.ErrRefused) {
 			t.Errorf("picture of the base's arming: %v, want refused", err)
+		}
+		if _, err := h.TakePicture("BASE", "arming"); !errors.Is(err, bridgetest.ErrRefused) {
+			t.Errorf("picture taken by the base's arming: %v, want refused", err)
 		}
 		if _, err := h.Recordings("CAM1", "occupancy", time.Now(), time.Now()); !errors.Is(err, bridgetest.ErrRefused) {
 			t.Errorf("recordings of a camera's occupancy: %v, want refused", err)

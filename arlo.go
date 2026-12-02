@@ -1,8 +1,8 @@
 // Package oikoarlo is the arlo type of Bridge of Oiko: it connects Oiko to
 // Arlo's cloud through go-arlo (Oiko's ADR 0010). Each base station carries
 // its location's mode, each camera its motion, battery and connection, and
-// its Picture and Live view (bridge.Cameras) and its Recordings
-// (bridge.Recordings).
+// its Picture, also taken on demand, and Live view (bridge.Cameras) and its
+// Recordings (bridge.Recordings).
 //
 // An Oiko built with this module imports it for its side effect, which
 // registers the type:
@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	arlo "github.com/llehouerou/go-arlo"
@@ -54,6 +55,9 @@ type Bridge struct {
 	port  bridge.Port
 	bases []string // Native Addresses of the base stations: they carry the mode
 	wasUp bool     // connected before: a reconnection backfills announcements
+
+	mu    sync.Mutex
+	waits map[chan string]string // TakePicture's waits for a SnapshotReady, to their camera
 }
 
 // client is the part of go-arlo's Client the Bridge uses.
@@ -62,6 +66,7 @@ type client interface {
 	SetMode(ctx context.Context, mode arlo.Mode) error
 	LastImages(ctx context.Context, cameraID string) (arlo.LastImages, error)
 	Stream(ctx context.Context, cameraID string) (string, error)
+	Snapshot(ctx context.Context, cameraID string) error
 	Library(ctx context.Context, from, to time.Time) ([]arlo.Recording, error)
 }
 
@@ -72,7 +77,7 @@ func newBridge(c client, log *slog.Logger) *Bridge {
 	t.ResponseHeaderTimeout = 30 * time.Second
 	t.DisableCompression = true
 	s3 := &http.Client{Transport: t}
-	return &Bridge{client: c, s3: s3, lib: newLibrary(c.Library, s3), log: log}
+	return &Bridge{client: c, s3: s3, lib: newLibrary(c.Library, s3), log: log, waits: map[chan string]string{}}
 }
 
 // open reads the passwords and returns a Bridge keeping its session in the
@@ -202,6 +207,45 @@ func get(ctx context.Context, s3 *http.Client, u string, header http.Header) (*h
 	return resp, err
 }
 
+// TakePicture has a camera take a full-frame snapshot now, waking it, and
+// returns it once Arlo reports it ready, 15 seconds at most after asking.
+// Its Last-Modified dates it, or else its report's arrival, which carries no
+// date. Its presigned URL never appears in an error.
+func (b *Bridge) TakePicture(ctx context.Context, address, _ string) (bridge.Picture, error) {
+	// Waiting before asking catches a report arriving during the request.
+	ready := make(chan string, 1)
+	b.mu.Lock()
+	b.waits[ready] = address
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		delete(b.waits, ready)
+		b.mu.Unlock()
+	}()
+	sctx, cancel := context.WithTimeout(ctx, 10*time.Second) // as for Picture
+	err := b.client.Snapshot(sctx, address)
+	cancel()
+	if err != nil {
+		return bridge.Picture{}, fmt.Errorf("arlo: %w", err)
+	}
+	select {
+	case u := <-ready:
+		arrived := time.Now()
+		pic, err := fetch(ctx, b.s3, "snapshot", u)
+		if err != nil {
+			return bridge.Picture{}, fmt.Errorf("arlo: %s: %w", address, err)
+		}
+		if pic.Taken.IsZero() {
+			pic.Taken = arrived
+		}
+		return pic, nil
+	case <-time.After(15 * time.Second):
+		return bridge.Picture{}, fmt.Errorf("arlo: %s: no snapshot within 15s", address)
+	case <-ctx.Done():
+		return bridge.Picture{}, fmt.Errorf("arlo: %s: %w", address, ctx.Err())
+	}
+}
+
 // Stream starts a camera's live stream, or joins the one running. Arlo's
 // RTSPS endpoint is an IP address its certificate does not name: rtspx://
 // tells Oiko not to verify it. The URL is a credential: never log it.
@@ -252,6 +296,17 @@ func (b *Bridge) handle(e arlo.Event) {
 		}
 	case arlo.Motion:
 		b.port.Report(e.ID, []bridge.Reading{{Function: "occupancy", Capability: "occupancy", Data: e.Active}}, now)
+	case arlo.SnapshotReady:
+		b.mu.Lock()
+		for ready, id := range b.waits {
+			if id == e.ID {
+				select {
+				case ready <- e.URL:
+				default: // already has one
+				}
+			}
+		}
+		b.mu.Unlock()
 	case arlo.ModeChanged:
 		// ponytail: every base of the account's one location carries its
 		// mode; a location argument if go-arlo ever follows several.

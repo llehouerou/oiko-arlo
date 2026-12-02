@@ -12,6 +12,7 @@ import (
 	"time"
 
 	arlo "github.com/llehouerou/go-arlo"
+	"github.com/llehouerou/oiko/bridge"
 	"github.com/llehouerou/oiko/bridge/bridgetest"
 )
 
@@ -57,6 +58,13 @@ func (f fakeClient) Stream(_ context.Context, id string) (string, error) {
 		return "", errors.New("no camera " + id)
 	}
 	return f.stream, nil
+}
+
+func (f fakeClient) Snapshot(_ context.Context, id string) error {
+	if _, ok := f.images[id]; !ok {
+		return errors.New("no camera " + id)
+	}
+	return nil
 }
 
 // network is S3 in memory, an http.RoundTripper: each host's handler answers
@@ -181,6 +189,96 @@ func TestStream(t *testing.T) {
 		u, err := b.Stream(t.Context(), "CAM1", "camera")
 		if want := "rtspx://192.0.2.1:443/stream?" + secret; err != nil || u != want {
 			t.Errorf("stream = %q, %v; want %q", u, err, want)
+		}
+	})
+}
+
+// TestTakePicture checks that another camera's snapshot leaves the camera
+// waiting, its own is fetched and dated by its Last-Modified, else on
+// arrival, a missing one fails after 15 s and a late one finds no one
+// waiting, and no error quotes a presigned URL. bridgetest takes no Picture
+// yet: the test calls TakePicture as Oiko does.
+func TestTakePicture(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		shot := time.Now().UTC().Add(-2 * time.Second).Truncate(time.Second) // CAM1's, a second's precision
+		s3 := network{"s3.test": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/CAM1.jpg", "/CAM2.jpg":
+				if r.URL.Path == "/CAM1.jpg" {
+					w.Header().Set("Last-Modified", shot.Format(http.TimeFormat))
+				}
+				w.Write([]byte(r.URL.Path[1:5]))
+			default:
+				http.NotFound(w, r)
+			}
+		})}
+		const u = "http://s3.test/"
+		c := fakeClient{s3: s3, images: map[string]arlo.LastImages{"CAM1": {}, "CAM2": {}}}
+		c.events, c.handled = make(chan arlo.Event), make(chan struct{})
+		b := newBridge(c, slog.New(slog.DiscardHandler))
+		b.s3.Transport = s3
+		go b.Run(t.Context(), bridgetest.New(b).Port())
+		emit := func(e arlo.Event) { c.events <- e; <-c.handled }
+		type result struct {
+			pic bridge.Picture
+			err error
+		}
+		take := func(ctx context.Context, address string) chan result {
+			r := make(chan result, 1)
+			go func() {
+				pic, err := b.TakePicture(ctx, address, "camera")
+				r <- result{pic, err}
+			}()
+			synctest.Wait()
+			return r
+		}
+
+		r := take(t.Context(), "CAM1")
+		time.Sleep(5 * time.Second)
+		emit(arlo.SnapshotReady{ID: "CAM2", URL: u + "CAM2.jpg?" + secret})
+		synctest.Wait()
+		if len(r) > 0 {
+			t.Fatalf("took CAM2's snapshot: %+v", <-r)
+		}
+		emit(arlo.SnapshotReady{ID: "CAM1", URL: u + "CAM1.jpg?" + secret})
+		if got := <-r; got.err != nil || string(got.pic.Data) != "CAM1" || got.pic.ContentType != "image/jpeg" || !got.pic.Taken.Equal(shot) {
+			t.Errorf("took %q %s %s, %v; want CAM1 taken %s", got.pic.Data, got.pic.ContentType, got.pic.Taken, got.err, shot)
+		}
+
+		r = take(t.Context(), "CAM2")
+		time.Sleep(5 * time.Second)
+		arrived := time.Now()
+		emit(arlo.SnapshotReady{ID: "CAM2", URL: u + "CAM2.jpg?" + secret}) // no Last-Modified
+		if got := <-r; got.err != nil || string(got.pic.Data) != "CAM2" || !got.pic.Taken.Equal(arrived) {
+			t.Errorf("took %q %s, %v; want CAM2 taken %s", got.pic.Data, got.pic.Taken, got.err, arrived)
+		}
+
+		start := time.Now()
+		if got := <-take(t.Context(), "CAM1"); got.err == nil || time.Since(start) != 15*time.Second {
+			t.Errorf("no snapshot: %v after %s, want an error after 15s", got.err, time.Since(start))
+		}
+		emit(arlo.SnapshotReady{ID: "CAM1", URL: u + "CAM1.jpg?" + secret}) // late
+		b.mu.Lock()
+		if len(b.waits) != 0 {
+			t.Errorf("%d waits left", len(b.waits))
+		}
+		b.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		if got := <-take(ctx, "CAM1"); !errors.Is(got.err, context.DeadlineExceeded) {
+			t.Errorf("cancelled: %v", got.err)
+		}
+		if got := <-take(t.Context(), "CAM9"); got.err == nil {
+			t.Error("no camera CAM9: no error")
+		}
+
+		r = take(t.Context(), "CAM1")
+		emit(arlo.SnapshotReady{ID: "CAM1", URL: u + "gone.jpg?" + secret})
+		if got := <-r; got.err == nil {
+			t.Error("snapshot gone: no error")
+		} else if strings.Contains(got.err.Error(), secret) || strings.Contains(got.err.Error(), ".jpg") {
+			t.Errorf("error quotes a URL: %v", got.err)
 		}
 	})
 }

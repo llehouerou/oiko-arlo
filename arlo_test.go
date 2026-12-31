@@ -125,8 +125,13 @@ func TestDescribe(t *testing.T) {
 		h, _ := home(t, fakeClient{})
 		devices := h.Devices()
 		base, cam := devices[0], devices[1]
-		if len(base.Functions) != 1 || base.Functions[0].Key != "arming" || len(base.Functions[0].Capabilities) != 1 {
+		if len(base.Functions) != 2 || base.Functions[0].Key != "arming" || len(base.Functions[0].Capabilities) != 1 {
 			t.Fatalf("base: %+v", base)
+		}
+		if s := base.Functions[1]; s.Key != "alarm" || s.Kind != "alarm" || len(s.Capabilities) != 2 ||
+			s.Capabilities[0].Type != bridge.Binary || !s.Capabilities[0].Access.Settable ||
+			s.Capabilities[1].Key != "volume" || *s.Capabilities[1].Min != 1 || *s.Capabilities[1].Max != 8 || !s.Capabilities[1].Access.Settable {
+			t.Errorf("siren: %+v", s)
 		}
 		mode := base.Functions[0].Capabilities[0]
 		if mode.Key != "mode" || mode.Type != bridge.Enum || !mode.Access.Settable {

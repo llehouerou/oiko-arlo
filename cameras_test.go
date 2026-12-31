@@ -23,6 +23,7 @@ type fakeClient struct {
 	stream  string
 	library func(from, to time.Time) []arlo.Recording
 	s3      network // where the presigned URLs point
+	sirens  chan sirenCall
 	events  chan arlo.Event
 	handled chan struct{}
 }

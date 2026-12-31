@@ -25,7 +25,12 @@ What it follows:
 - each base station: whether it is connected (its Availability), and the location's mode,
   as the `mode` Capability of an `arming` Function. Oiko can set it to `standby`, `armHome`
   or `armAway`; a custom mode the owner activates in Arlo's app is shown as `custom`, and
-  cannot be commanded.
+  cannot be commanded. A base with a siren (VMB400x, VMB450x) has an `alarm` Function:
+  Oiko sounds it with `alarm` true, for 180 seconds, which the base counts itself so
+  that it stops even when the network is down, and silences it with `alarm` false. Its
+  `volume`, 1 to 8 (4 until set), applies to the next time it sounds; a Command may
+  carry both. The siren is reported on or off only as the base says, and off at the
+  latest once its 180 seconds have run.
 
 The Bridge is online while Arlo's event stream is connected. Its Replay ends once the
 location's mode is known, the cameras' state following it within a second or two.

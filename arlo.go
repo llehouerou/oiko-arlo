@@ -1,6 +1,6 @@
 // Package oikoarlo is the arlo type of Bridge of Oiko: it connects Oiko to
 // Arlo's cloud through go-arlo (Oiko's ADR 0010). Each base station carries
-// its location's mode, each camera its motion, battery and connection, and
+// its location's mode and its siren, each camera its motion, battery and connection, and
 // its Picture, also taken on demand, and Live view (bridge.Cameras) and its
 // Recordings (bridge.Recordings).
 //
@@ -56,8 +56,9 @@ type Bridge struct {
 	bases []string // Native Addresses of the base stations: they carry the mode
 	wasUp bool     // connected before: a reconnection backfills announcements
 
-	mu    sync.Mutex
-	waits map[chan string]string // TakePicture's waits for a SnapshotReady, to their camera
+	mu     sync.Mutex
+	waits  map[chan string]string // TakePicture's waits for a SnapshotReady, to their camera
+	sirens map[string]*siren      // by base station
 }
 
 // client is the part of go-arlo's Client the Bridge uses.
@@ -67,6 +68,8 @@ type client interface {
 	LastImages(ctx context.Context, cameraID string) (arlo.LastImages, error)
 	Stream(ctx context.Context, cameraID string) (string, error)
 	Snapshot(ctx context.Context, cameraID string) error
+	SirenOn(ctx context.Context, baseID string, d time.Duration, volume int) error
+	SirenOff(ctx context.Context, baseID string) error
 	Library(ctx context.Context, from, to time.Time) ([]arlo.Recording, error)
 }
 
@@ -77,7 +80,7 @@ func newBridge(c client, log *slog.Logger) *Bridge {
 	t.ResponseHeaderTimeout = 30 * time.Second
 	t.DisableCompression = true
 	s3 := &http.Client{Transport: t}
-	return &Bridge{client: c, s3: s3, lib: newLibrary(c.Library, s3), log: log, waits: map[chan string]string{}}
+	return &Bridge{client: c, s3: s3, lib: newLibrary(c.Library, s3), log: log, waits: map[chan string]string{}, sirens: map[string]*siren{}}
 }
 
 // open reads the passwords and returns a Bridge keeping its session in the
@@ -126,12 +129,18 @@ func (b *Bridge) Run(ctx context.Context, p bridge.Port) {
 	}
 }
 
-// Send sets the location's mode, until ctx ends with the Command's timeout;
-// the ModeChanged go-arlo then reports confirms the Command. Oiko only lets
-// through the one settable Capability.
+// Send sets the location's mode or sounds a base's siren, until ctx ends
+// with the Command's timeout. The ModeChanged go-arlo then reports confirms
+// a mode; the siren reports itself (sendSiren).
 func (b *Bridge) Send(ctx context.Context, address, function string, values map[string]any, transition time.Duration) error {
-	mode, _ := values["mode"].(string)
-	return b.client.SetMode(ctx, arlo.Mode(mode))
+	switch function {
+	case "arming":
+		mode, _ := values["mode"].(string)
+		return b.client.SetMode(ctx, arlo.Mode(mode))
+	case alarm:
+		return b.sendSiren(ctx, address, values)
+	}
+	return fmt.Errorf("arlo: %s: no settable Function %q", address, function)
 }
 
 // Oiko asks the camera methods (bridge.Cameras, bridge.PictureTaker,
@@ -291,6 +300,7 @@ func (b *Bridge) handle(e arlo.Event) {
 			}
 		}
 		b.port.SyncDevices(devices)
+		b.reportVolumes(e)
 	case arlo.DeviceState:
 		if e.Connected != nil {
 			b.port.SetAvailability(e.ID, map[bool]bridge.Availability{true: bridge.Online, false: bridge.Offline}[*e.Connected])
@@ -311,6 +321,8 @@ func (b *Bridge) handle(e arlo.Event) {
 			}
 		}
 		b.mu.Unlock()
+	case arlo.Siren:
+		b.sounding(e.ID, e.On)
 	case arlo.ModeChanged:
 		// ponytail: every base of the account's one location carries its
 		// mode; a location argument if go-arlo ever follows several.
@@ -342,6 +354,9 @@ func describe(d arlo.Device) bridge.Device {
 			Access:   bridge.Access{Observable: true, Settable: true},
 			Category: bridge.Primary,
 		}}}}
+		if hasSiren(d.Model) {
+			dev.Functions = append(dev.Functions, sirenFunction)
+		}
 	case "camera":
 		dev.Functions = []bridge.Function{{Key: "occupancy", Kind: "occupancy", Capabilities: []bridge.Capability{{
 			Key: "occupancy", Label: "Occupancy", Type: bridge.Binary, Access: observable, Category: bridge.Primary,

@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1" # new vulnerabilities appear without a push
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      # The dev shell pins Go.
+      - run: nix develop -c bash -c 'test -z "$(gofmt -l . | tee /dev/stderr)"'
+      - run: nix develop -c go vet ./...
+      - run: nix develop -c go test -race ./...
+
+  vulnerabilities:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - run: nix develop -c go run golang.org/x/vuln/cmd/govulncheck@latest ./...
